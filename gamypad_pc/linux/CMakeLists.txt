@@ -140,8 +140,12 @@ target_include_directories(gamepad PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../native
 )
 
+# The force-feedback handler runs on its own thread.
+find_package(Threads REQUIRED)
+
 target_link_libraries(gamepad PRIVATE
     ${CMAKE_DL_LIBS}
+    Threads::Threads
 )
 
 # Link gamepad library into the runner executable

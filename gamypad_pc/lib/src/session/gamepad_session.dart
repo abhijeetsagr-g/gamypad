@@ -16,6 +16,7 @@ class GamepadSession {
   GamepadSession({required this.socket, required this.device});
 
   StreamSubscription<Message>? _subscription;
+  StreamSubscription<RumbleMessage>? _rumbleSubscription;
 
   Stream<ConnectionState> get state => socket.state;
   int get port => socket.port;
@@ -30,6 +31,12 @@ class GamepadSession {
       },
     );
     _trace('subscribed to ${socket.runtimeType}.messages');
+    // Force feedback flows the other way: game -> device -> phone. A plain
+    // listener keeps it off the input path entirely.
+    _rumbleSubscription = device.rumble.listen((message) {
+      _trace('rumble -> phone: ${message.encode()}');
+      socket.send(message);
+    });
     try {
       await socket.start(port: port);
       _trace('socket.start() returned, port=${socket.port}');
@@ -39,12 +46,18 @@ class GamepadSession {
       // Leave nothing subscribed, or a retry would apply every message twice.
       await _subscription?.cancel();
       _subscription = null;
+      await _rumbleSubscription?.cancel();
+      _rumbleSubscription = null;
       rethrow;
     }
   }
 
   Future<void> stop() async {
     _trace('stop() called');
+    // Tell the phone to go quiet while the socket can still reach it.
+    socket.send(const RumbleStopAll());
+    await _rumbleSubscription?.cancel();
+    _rumbleSubscription = null;
     await _subscription?.cancel();
     _subscription = null;
     _trace('subscription cancelled');
@@ -67,6 +80,9 @@ class GamepadSession {
         device.setStick(stick, x, y);
       case MotionMessage():
         device.setMotion(message);
+      case RumbleMessage():
+        // Rumble only travels PC -> phone; nothing to do if one comes back.
+        break;
       case Ping():
         socket.send(const Pong());
       case Pong():

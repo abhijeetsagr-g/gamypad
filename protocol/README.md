@@ -56,6 +56,9 @@ switch (message) {
     gamepad.setTrigger(trigger, value);
   case StickMessage(:final stick, :final x, :final y):
     gamepad.setStick(stick, x, y);
+  case RumbleMessage():
+    // PC to phone only; the PC ignores these.
+    break;
   case Ping():
     send(const Pong());
   case Pong():
@@ -104,6 +107,26 @@ numbers for sticks. Numeric strings are also accepted when decoding.
 `GamepadButton`.
 
 `GamepadStick` — `leftStick`, `rightStick`.
+
+`RumbleMessage` — force feedback, sent **PC to phone** (every other message
+travels phone to PC). Marked by `"protocol":"rumble"`, with its own `version`
+(`1`) and its own `type`: `effect_start`, `effect_stop`, `effect_remove`,
+`stop_all`.
+
+```json
+{"protocol":"rumble","version":1,"type":"effect_start","effectId":12,"effectType":"rumble","strong":50000,"weak":25000,"durationMs":1000,"delayMs":0}
+{"protocol":"rumble","version":1,"type":"effect_stop","effectId":12}
+{"protocol":"rumble","version":1,"type":"effect_remove","effectId":12}
+{"protocol":"rumble","version":1,"type":"stop_all"}
+```
+
+`strong` / `weak` stay in the Linux `0..65535` range, `durationMs` / `delayMs`
+are milliseconds (a `durationMs` of `0` is Linux's "until stopped", so receivers
+must bound it). Out-of-range numbers are clamped when parsing; an unknown
+`version`, `type` or `effectType` throws `FormatException`, which both
+transports drop, so unknown rumble messages are ignored safely. UDP can lose
+a datagram, so receivers must also let every effect expire on its own
+`durationMs` rather than rely on a stop arriving.
 
 `MotionMessage` — `action: "motion"`, value `{gx,gy,gz,ax,ay,az}`. Gyro is
 millidegrees per second (±`gyroMax`), accelerometer is milli-g (±`accelMax`),

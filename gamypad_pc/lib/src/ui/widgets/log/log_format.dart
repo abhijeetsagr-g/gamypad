@@ -45,6 +45,11 @@ LogParts describe(Message message) => switch (message) {
       'accel x:${_pad(ax)} y:${_pad(ay)} z:${_pad(az)}',
       valueColor: ColorPalette.accent,
     ),
+  RumbleMessage(:final type, :final effectId) => LogParts(
+    'rumble',
+    effectId == null ? type : '$type  #$effectId',
+    valueColor: ColorPalette.accent,
+  ),
   Ping() => const LogParts('PING', '', valueColor: ColorPalette.muted),
   Pong() => const LogParts('PONG', '', valueColor: ColorPalette.muted),
 };

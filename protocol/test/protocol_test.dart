@@ -464,4 +464,145 @@ void main() {
       );
     });
   });
+
+  group('RumbleMessage', () {
+    Message roundTrip(Message m) => Message.fromJson(_decode(m.encode()));
+
+    test('effect_start matches the documented wire example', () {
+      const start = RumbleEffectStart(
+        effectId: 12,
+        strong: 50000,
+        weak: 25000,
+        durationMs: 1000,
+      );
+      expect(_decode(start.encode()), {
+        'protocol': 'rumble',
+        'version': 1,
+        'type': 'effect_start',
+        'effectId': 12,
+        'effectType': 'rumble',
+        'strong': 50000,
+        'weak': 25000,
+        'durationMs': 1000,
+        'delayMs': 0,
+      });
+    });
+
+    test('every variant round-trips', () {
+      const start = RumbleEffectStart(
+        effectId: 3,
+        strong: 65535,
+        weak: 0,
+        durationMs: 250,
+        delayMs: 40,
+      );
+      final back = roundTrip(start) as RumbleEffectStart;
+      expect(back.effectId, 3);
+      expect(back.strong, 65535);
+      expect(back.weak, 0);
+      expect(back.durationMs, 250);
+      expect(back.delayMs, 40);
+
+      expect(
+        (roundTrip(
+          const RumbleEffectStop(effectId: 3),
+        ) as RumbleEffectStop).effectId,
+        3,
+      );
+      expect(
+        (roundTrip(
+          const RumbleEffectRemove(effectId: 3),
+        ) as RumbleEffectRemove).effectId,
+        3,
+      );
+      expect(roundTrip(const RumbleStopAll()), isA<RumbleStopAll>());
+    });
+
+    test('stop_all has no effect id and no extra keys', () {
+      expect(_decode(const RumbleStopAll().encode()), {
+        'protocol': 'rumble',
+        'version': 1,
+        'type': 'stop_all',
+      });
+      expect(const RumbleStopAll().effectId, isNull);
+    });
+
+    test('out-of-range numbers are clamped, not rejected', () {
+      final m = Message.fromJson({
+        'protocol': 'rumble',
+        'version': 1,
+        'type': 'effect_start',
+        'effectId': 99999,
+        'effectType': 'rumble',
+        'strong': 1000000,
+        'weak': -5,
+        'durationMs': '70000',
+        'delayMs': 1e9,
+      }) as RumbleEffectStart;
+      expect(m.effectId, rumbleEffectIdMax);
+      expect(m.strong, rumbleMagnitudeMax);
+      expect(m.weak, rumbleMagnitudeMin);
+      expect(m.durationMs, rumbleTimeMaxMs);
+      expect(m.delayMs, rumbleTimeMaxMs);
+    });
+
+    test('unknown versions, types and effect types are rejected', () {
+      for (final bad in <Map<String, dynamic>>[
+        {'protocol': 'rumble', 'version': 2, 'type': 'stop_all'},
+        {'protocol': 'rumble', 'type': 'stop_all'},
+        {'protocol': 'rumble', 'version': 1, 'type': 'wobble'},
+        {
+          'protocol': 'rumble',
+          'version': 1,
+          'type': 'effect_start',
+          'effectId': 1,
+          'effectType': 'periodic',
+          'strong': 1,
+          'weak': 1,
+          'durationMs': 1,
+          'delayMs': 0,
+        },
+      ]) {
+        expect(
+          () => Message.fromJson(bad),
+          throwsA(isA<FormatException>()),
+          reason: '$bad',
+        );
+      }
+    });
+
+    test('a missing or non-numeric field is rejected', () {
+      for (final bad in <Map<String, dynamic>>[
+        {'protocol': 'rumble', 'version': 1, 'type': 'effect_stop'},
+        {
+          'protocol': 'rumble',
+          'version': 1,
+          'type': 'effect_stop',
+          'effectId': 'nope',
+        },
+        {
+          'protocol': 'rumble',
+          'version': 1,
+          'type': 'effect_start',
+          'effectId': 1,
+          'effectType': 'rumble',
+          'strong': null,
+          'weak': 1,
+          'durationMs': 1,
+          'delayMs': 0,
+        },
+      ]) {
+        expect(
+          () => Message.fromJson(bad),
+          throwsA(isA<FormatException>()),
+          reason: '$bad',
+        );
+      }
+    });
+
+    test('rumble `type` does not collide with ping/pong', () {
+      expect(Message.fromJson({'type': 'ping'}), isA<Ping>());
+      expect(roundTrip(const RumbleStopAll()), isNot(isA<Ping>()));
+    });
+  });
 }

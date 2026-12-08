@@ -54,6 +54,7 @@ for the most reliable, lowest-latency connection.
 - Automatic pairing via QR code scan (manual IP entry also works)
 - Resize and reposition every pad element with the built-in layout editor
 - Optional haptic feedback and digital-trigger mode
+- Realtime rumble *(experimental)* — when a game rumbles the virtual pad, your phone vibrates. Off by default; turn it on in the Android app's settings
 - Connection watchdog — detects disconnects on both ends automatically
 
 ---
