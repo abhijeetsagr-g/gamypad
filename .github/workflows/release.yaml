@@ -389,23 +389,43 @@ jobs:
               command -v zstd
               command -v bsdtar
 
-              # Force Zstandard package compression.
-              printf '%s\n' "PKGEXT='.pkg.tar.zst'" >> /etc/makepkg.conf
+              echo "=== Fixing makepkg configuration ==="
 
-              grep "^PKGEXT=" /etc/makepkg.conf
+              # Remove every existing PKGEXT assignment.
+              sed -i -E "/^[[:space:]]*PKGEXT[[:space:]]*=/d" /etc/makepkg.conf
+
+              # Write exactly one valid package extension.
+              printf "%s\n" "PKGEXT=.pkg.tar.zst" >> /etc/makepkg.conf
+
+              echo "=== Checking makepkg configuration ==="
+
+              grep -n "^PKGEXT=" /etc/makepkg.conf
+
+              source /etc/makepkg.conf
+
+              if [[ "$PKGEXT" != ".pkg.tar.zst" ]]; then
+                echo "ERROR: Incorrect effective PKGEXT: $PKGEXT"
+                exit 1
+              fi
+
+              echo "Confirmed: $PKGEXT"
 
               useradd -m builder
               chown -R builder:builder /build
 
+              echo "=== Building Arch package ==="
+
               su builder -c "makepkg --noconfirm --cleanbuild --nodeps"
 
               echo "=== Generated packages ==="
-              find /build -maxdepth 1 -type f -name "*.pkg.tar.zst" -print
 
-              PACKAGE="$(find /build -maxdepth 1 -type f -name "*.pkg.tar.zst" -print -quit)"
+              find /build -maxdepth 1 -type f -name "*.pkg.tar*" -print
 
-              if [ -z "$PACKAGE" ]; then
-                echo "ERROR: No Zstandard Arch package was generated."
+              # Select the main package, not the debug package.
+              PACKAGE="$(find /build -maxdepth 1 -type f -name "gamypad-[0-9]*.pkg.tar.zst" -print -quit)"
+
+              if [[ -z "$PACKAGE" ]]; then
+                echo "ERROR: Main Zstandard Arch package was not generated."
                 exit 1
               fi
 
@@ -413,28 +433,33 @@ jobs:
 
               bsdtar -tf "$PACKAGE" > /tmp/package-contents.txt
 
-              if [ ! -s /tmp/package-contents.txt ]; then
-                echo "ERROR: Empty package archive."
+              if [[ ! -s /tmp/package-contents.txt ]]; then
+                echo "ERROR: Package archive is empty."
                 exit 1
               fi
 
-              echo "=== Valid Zstandard package ==="
+              zstd -t "$PACKAGE"
+
+              echo "=== Valid package ==="
               ls -lh "$PACKAGE"
             '
 
           echo "=== Checking host artifacts ==="
 
-          PACKAGE="$(find arch-build -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -quit)"
+          PACKAGE="$(find arch-build -maxdepth 1 -type f -name 'gamypad-[0-9]*.pkg.tar.zst' -print -quit)"
 
-          if [ -z "$PACKAGE" ]; then
-            echo "::error::No Zstandard Arch package found on the host."
+          if [[ -z "$PACKAGE" ]]; then
+            echo "::error::No main Zstandard Arch package found on the host."
+            find arch-build -maxdepth 1 -type f -name '*.pkg.tar*' -print
             exit 1
           fi
 
           DEST="release-assets/Gamypad-${VERSION}-variant${VARIANT}-linux-${ARCH}.pkg.tar.zst"
 
           cp "$PACKAGE" "$DEST"
+
           test -s "$DEST"
+          zstd -t "$DEST"
 
           echo "=== Release artifact ready ==="
           ls -lh "$DEST"
