@@ -13,6 +13,10 @@ typedef _GamepadReleaseKeyC = Void Function(Pointer<Void>, Pointer<Utf8>);
 typedef _GamepadSetAxisC = Void Function(Pointer<Void>, Int32, Int32, Int32);
 typedef _GamepadSetTriggerC = Void Function(Pointer<Void>, Int32, Int32);
 typedef _GamepadSetDpadC = Void Function(Pointer<Void>, Int32, Int32);
+typedef _GamepadPollRumbleC = Int32 Function(
+  Pointer<Void>,
+  Pointer<NativeRumbleEvent>,
+);
 typedef _MotionSetC = Void Function(
   Pointer<Void>,
   Int32,
@@ -23,6 +27,23 @@ typedef _MotionSetC = Void Function(
   Int32,
 );
 
+/// One force-feedback event from native. Layout must match `RumbleEvent` in
+/// native/Gamepad.h exactly: six consecutive int32s.
+final class NativeRumbleEvent extends Struct {
+  @Int32()
+  external int type;
+  @Int32()
+  external int effectId;
+  @Int32()
+  external int strong;
+  @Int32()
+  external int weak;
+  @Int32()
+  external int durationMs;
+  @Int32()
+  external int delayMs;
+}
+
 // Dart typedefs
 typedef GamepadNew = Pointer<Void> Function();
 typedef GamepadDelete = void Function(Pointer<Void>);
@@ -31,6 +52,10 @@ typedef GamepadReleaseKey = void Function(Pointer<Void>, Pointer<Utf8>);
 typedef GamepadSetAxis = void Function(Pointer<Void>, int, int, int);
 typedef GamepadSetTrigger = void Function(Pointer<Void>, int, int);
 typedef GamepadSetDpad = void Function(Pointer<Void>, int, int);
+typedef GamepadPollRumble = int Function(
+  Pointer<Void>,
+  Pointer<NativeRumbleEvent>,
+);
 typedef MotionSet = void Function(Pointer<Void>, int, int, int, int, int, int);
 
 // Use this function to run those C++ functions
@@ -53,6 +78,13 @@ final GamepadSetTrigger gamepadSetTrigger = _lib
     );
 final GamepadSetDpad gamepadSetDpad = _lib
     .lookupFunction<_GamepadSetDpadC, GamepadSetDpad>('Gamepad_setDpad');
+
+/// Copies the oldest pending rumble event into the struct and returns 1, or
+/// returns 0 when there is none. Never blocks.
+final GamepadPollRumble gamepadPollRumble = _lib
+    .lookupFunction<_GamepadPollRumbleC, GamepadPollRumble>(
+      'Gamepad_pollRumble',
+    );
 
 /// Returns a null pointer when the motion device cannot be created.
 final GamepadNew motionNew = _lib.lookupFunction<_GamepadNewC, GamepadNew>(

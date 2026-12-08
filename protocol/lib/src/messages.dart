@@ -34,6 +34,30 @@ const int gyroMin = -gyroMax;
 const int accelMax = 16000;
 const int accelMin = -accelMax;
 
+/// Version of the rumble sub-protocol. A rumble message carrying any other
+/// version is rejected (and therefore ignored by both transports), so a future
+/// incompatible revision cannot be misread by an old peer.
+const int rumbleProtocolVersion = 1;
+
+/// Inclusive bounds for the `strong` / `weak` magnitudes of a rumble effect.
+///
+/// These are the Linux `struct ff_rumble_effect` ranges (unsigned 16-bit) and
+/// stay in that range on the wire. Scaling to a phone's actuator is the
+/// receiver's job.
+const int rumbleMagnitudeMin = 0;
+const int rumbleMagnitudeMax = 65535;
+
+/// Inclusive bounds for `durationMs` / `delayMs`. Linux stores `replay.length`
+/// and `replay.delay` as unsigned 16-bit milliseconds. A duration of 0 means
+/// "until stopped" on Linux; receivers decide how to bound that.
+const int rumbleTimeMinMs = 0;
+const int rumbleTimeMaxMs = 65535;
+
+/// Inclusive bounds for an `effectId`. Linux effect ids are signed 16-bit and
+/// non-negative once assigned.
+const int rumbleEffectIdMin = 0;
+const int rumbleEffectIdMax = 32767;
+
 /// Messages exactly as they are on the wire (JSON).
 ///
 /// Every message uses the same two keys. `action` names the input, `value`
@@ -47,6 +71,10 @@ const int accelMin = -accelMax;
 ///   Motion:   {"action":"motion","value":{"gx":0,"gy":0,"gz":0,"ax":0,"ay":1000,"az":0}}
 ///
 /// The `type` key is reserved for connection health; everything else is input.
+///
+/// The one exception travels the other way (PC to phone): force-feedback
+/// ("rumble") messages carry `"protocol":"rumble"` and their own `version` and
+/// `type`. See [RumbleMessage].
 sealed class Message {
   const Message();
   Map<String, dynamic> toJson();
@@ -54,6 +82,12 @@ sealed class Message {
   String encode() => jsonEncode(toJson());
 
   factory Message.fromJson(Map<String, dynamic> json) {
+    // Rumble messages reuse the `type` key for their own vocabulary, so they
+    // are recognised by `protocol` first.
+    if (json['protocol'] == RumbleMessage.protocol) {
+      return RumbleMessage.parse(json);
+    }
+
     final type = json['type'];
     if (type != null) {
       return switch (type) {
@@ -121,6 +155,23 @@ int _asInt(Object? raw, String field, int min, int max) {
 
 /// Buttons carry 1 for pressed and 0 for released.
 bool _asFlag(Object? raw) => _asInt(raw, 'value', 0, 1) == 1;
+
+/// Like [_asInt], but an out-of-range number is pulled into range instead of
+/// rejected. Rumble values come from a game, not a UI, so a wild one should
+/// still do something bounded rather than be dropped. A missing or non-numeric
+/// value is still an error.
+int _asClampedInt(Object? raw, String field, int min, int max) {
+  num? parsed;
+  if (raw is num) {
+    parsed = raw;
+  } else if (raw is String) {
+    parsed = num.tryParse(raw);
+  }
+  if (parsed == null || parsed.isNaN || parsed.isInfinite) {
+    throw FormatException('"$field" must be a number, got: $raw');
+  }
+  return parsed.toInt().clamp(min, max);
+}
 
 // Watchdogs Functions, to check health of connection
 final class Ping extends Message {
@@ -259,4 +310,197 @@ final class MotionMessage extends Message {
     'action': action,
     'value': {'gx': gx, 'gy': gy, 'gz': gz, 'ax': ax, 'ay': ay, 'az': az},
   };
+}
+
+/// Force feedback, PC to phone. A game rumbles the virtual pad; the PC turns
+/// that into one of these and the phone vibrates.
+///
+/// Rumble has its own tiny sub-protocol, versioned independently of input:
+///
+///   {"protocol":"rumble","version":1,"type":"effect_start","effectId":12,
+///    "effectType":"rumble","strong":50000,"weak":25000,"durationMs":1000,
+///    "delayMs":0}
+///   {"protocol":"rumble","version":1,"type":"effect_stop","effectId":12}
+///   {"protocol":"rumble","version":1,"type":"effect_remove","effectId":12}
+///   {"protocol":"rumble","version":1,"type":"stop_all"}
+///
+/// Magnitudes stay in the Linux 0..65535 range in transit; time is in
+/// milliseconds. [RumbleMessage.parse] clamps out-of-range numbers and throws
+/// [FormatException] for anything it does not understand, which both
+/// transports already treat as "drop the datagram", so unknown rumble types
+/// are ignored safely.
+sealed class RumbleMessage extends Message {
+  const RumbleMessage();
+
+  /// The value of the `protocol` key that marks a rumble message.
+  static const protocol = 'rumble';
+
+  /// The only `effectType` defined by version 1.
+  static const effectTypeRumble = 'rumble';
+
+  /// The wire `type` token, e.g. `effect_start`.
+  String get type;
+
+  /// The Linux effect id this message is about, or null for [RumbleStopAll].
+  int? get effectId;
+
+  Map<String, dynamic> get _header => {
+    'protocol': protocol,
+    'version': rumbleProtocolVersion,
+    'type': type,
+  };
+
+  factory RumbleMessage.parse(Map<String, dynamic> json) {
+    if (json['protocol'] != protocol) {
+      throw FormatException('Not a rumble message: $json');
+    }
+    final version = json['version'];
+    if (version != rumbleProtocolVersion) {
+      throw FormatException('Unsupported rumble version: $version');
+    }
+
+    int id() => _asClampedInt(
+      json['effectId'],
+      'effectId',
+      rumbleEffectIdMin,
+      rumbleEffectIdMax,
+    );
+
+    final type = json['type'];
+    switch (type) {
+      case RumbleEffectStart.wireType:
+        final effectType = json['effectType'];
+        if (effectType != effectTypeRumble) {
+          throw FormatException('Unknown rumble effectType: $effectType');
+        }
+        return RumbleEffectStart(
+          effectId: id(),
+          strong: _asClampedInt(
+            json['strong'],
+            'strong',
+            rumbleMagnitudeMin,
+            rumbleMagnitudeMax,
+          ),
+          weak: _asClampedInt(
+            json['weak'],
+            'weak',
+            rumbleMagnitudeMin,
+            rumbleMagnitudeMax,
+          ),
+          durationMs: _asClampedInt(
+            json['durationMs'],
+            'durationMs',
+            rumbleTimeMinMs,
+            rumbleTimeMaxMs,
+          ),
+          delayMs: _asClampedInt(
+            json['delayMs'],
+            'delayMs',
+            rumbleTimeMinMs,
+            rumbleTimeMaxMs,
+          ),
+        );
+      case RumbleEffectStop.wireType:
+        return RumbleEffectStop(effectId: id());
+      case RumbleEffectRemove.wireType:
+        return RumbleEffectRemove(effectId: id());
+      case RumbleStopAll.wireType:
+        return const RumbleStopAll();
+      default:
+        throw FormatException('Unknown rumble type: $type');
+    }
+  }
+}
+
+/// Start (or restart, or replace) the effect [effectId].
+///
+/// [durationMs] of 0 is Linux's "until stopped"; the receiver bounds it.
+/// [delayMs] is how long to wait before the effect begins.
+final class RumbleEffectStart extends RumbleMessage {
+  static const wireType = 'effect_start';
+
+  @override
+  final int effectId;
+  final int strong;
+  final int weak;
+  final int durationMs;
+  final int delayMs;
+
+  const RumbleEffectStart({
+    required this.effectId,
+    required this.strong,
+    required this.weak,
+    required this.durationMs,
+    this.delayMs = 0,
+  }) : assert(effectId >= rumbleEffectIdMin && effectId <= rumbleEffectIdMax),
+       assert(strong >= rumbleMagnitudeMin && strong <= rumbleMagnitudeMax),
+       assert(weak >= rumbleMagnitudeMin && weak <= rumbleMagnitudeMax),
+       assert(durationMs >= rumbleTimeMinMs && durationMs <= rumbleTimeMaxMs),
+       assert(delayMs >= rumbleTimeMinMs && delayMs <= rumbleTimeMaxMs);
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, dynamic> toJson() => {
+    ..._header,
+    'effectId': effectId,
+    'effectType': RumbleMessage.effectTypeRumble,
+    'strong': strong,
+    'weak': weak,
+    'durationMs': durationMs,
+    'delayMs': delayMs,
+  };
+}
+
+/// Stop playing [effectId]. The effect still exists on the PC and may be
+/// started again.
+final class RumbleEffectStop extends RumbleMessage {
+  static const wireType = 'effect_stop';
+
+  @override
+  final int effectId;
+
+  const RumbleEffectStop({required this.effectId})
+    : assert(effectId >= rumbleEffectIdMin && effectId <= rumbleEffectIdMax);
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, dynamic> toJson() => {..._header, 'effectId': effectId};
+}
+
+/// The effect [effectId] was erased on the PC; forget it entirely.
+final class RumbleEffectRemove extends RumbleMessage {
+  static const wireType = 'effect_remove';
+
+  @override
+  final int effectId;
+
+  const RumbleEffectRemove({required this.effectId})
+    : assert(effectId >= rumbleEffectIdMin && effectId <= rumbleEffectIdMax);
+
+  @override
+  String get type => wireType;
+
+  @override
+  Map<String, dynamic> toJson() => {..._header, 'effectId': effectId};
+}
+
+/// Silence everything. Sent when the PC server stops, and usable as a panic
+/// button.
+final class RumbleStopAll extends RumbleMessage {
+  static const wireType = 'stop_all';
+
+  const RumbleStopAll();
+
+  @override
+  String get type => wireType;
+
+  @override
+  int? get effectId => null;
+
+  @override
+  Map<String, dynamic> toJson() => _header;
 }

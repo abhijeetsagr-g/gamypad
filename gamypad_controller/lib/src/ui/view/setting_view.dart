@@ -43,6 +43,9 @@ class SettingView extends ConsumerWidget {
             onVibrateChanged: (value) => ref
                 .read(settingControllerProvider.notifier)
                 .commit(model.copyWith(vibrate: value)),
+            onRealtimeRumbleChanged: (value) => ref
+                .read(settingControllerProvider.notifier)
+                .commit(model.copyWith(realtimeRumble: value)),
             onDigitalTriggersChanged: (value) => ref
                 .read(settingControllerProvider.notifier)
                 .commit(model.copyWith(digitalTriggers: value)),
@@ -68,6 +71,7 @@ class _Body extends StatelessWidget {
   const _Body({
     required this.model,
     required this.onVibrateChanged,
+    required this.onRealtimeRumbleChanged,
     required this.onDigitalTriggersChanged,
     required this.onRememberPcAddressChanged,
     required this.onGyroEnabledChanged,
@@ -77,6 +81,7 @@ class _Body extends StatelessWidget {
 
   final SettingModel model;
   final ValueChanged<bool> onVibrateChanged;
+  final ValueChanged<bool> onRealtimeRumbleChanged;
   final ValueChanged<bool> onDigitalTriggersChanged;
   final ValueChanged<bool> onRememberPcAddressChanged;
   final ValueChanged<bool> onGyroEnabledChanged;
@@ -99,6 +104,16 @@ class _Body extends StatelessWidget {
               subtitle: 'Haptic feedback on button presses',
               value: model.vibrate,
               onChanged: onVibrateChanged,
+            ),
+            const SizedBox(height: 24),
+            SwitchRow(
+              label: 'EXPERIMENTAL',
+              title: 'Realtime rumble (experimental)',
+              subtitle:
+                  'Vibrate this phone when a game on the PC sends controller '
+                  'rumble feedback',
+              value: model.realtimeRumble,
+              onChanged: onRealtimeRumbleChanged,
             ),
             const SizedBox(height: 24),
             SwitchRow(

@@ -158,6 +158,14 @@ class UdpTransport implements GamepadTransport {
       return;
     }
 
+    // Rumble is the only thing the PC sends unprompted. It is passed on as-is
+    // and deliberately does not count as a pong: link health stays decided by
+    // the ping/pong exchange alone.
+    if (message is RumbleMessage) {
+      _incoming.add(message);
+      return;
+    }
+
     if (message is! Pong) return;
 
     _lastPong = DateTime.now();
