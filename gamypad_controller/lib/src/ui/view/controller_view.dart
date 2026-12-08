@@ -7,6 +7,7 @@ import 'package:gamypad_controller/src/ui/state/connection_controller.dart';
 import 'package:gamypad_controller/src/ui/state/gyro_provider.dart';
 import 'package:gamypad_controller/src/ui/state/input_provider.dart';
 import 'package:gamypad_controller/src/ui/state/layout_controller.dart';
+import 'package:gamypad_controller/src/ui/state/rumble_provider.dart';
 import 'package:gamypad_controller/src/ui/state/setting_controller.dart';
 import 'package:gamypad_controller/src/ui/widgets/home/connection_status_badge.dart';
 import 'package:gamypad_controller/src/ui/widgets/pad/pad_renderer.dart';
@@ -43,6 +44,8 @@ class _ControllerViewState extends ConsumerState<ControllerView>
     if (state != AppLifecycleState.resumed) {
       _resumePending = true;
       _input.releaseAll();
+      // Nothing should keep buzzing in a pocket.
+      ref.read(rumbleManagerProvider).cancelAll();
       return;
     }
 
@@ -73,6 +76,8 @@ class _ControllerViewState extends ConsumerState<ControllerView>
     final connection = ref.watch(connectionControllerProvider);
     // Keeps the sensors running (or not) for as long as the pad is on screen.
     ref.watch(gyroControllerProvider);
+    // Same for rumble: only active while the pad is on screen.
+    ref.watch(rumbleManagerProvider);
 
     final input = ref.read(inputProvider);
     final layout = ref.watch(layoutControllerProvider).value;

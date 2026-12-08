@@ -1,13 +1,25 @@
 #include "Gamepad.h"
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <linux/uinput.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+// How many effects the kernel may hold for this device at once.
+static const int FF_EFFECTS_MAX = 16;
+
+// Rumble events waiting for Dart to collect them. If Dart stops polling, this
+// is the bound: on overflow we drop everything and queue a stop-all, so a
+// stuck consumer can only ever result in silence, never in stale vibration.
+static const size_t RUMBLE_QUEUE_MAX = 256;
+
 Gamepad::Gamepad() {
-  fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+  // O_RDWR: force feedback requests come back to us on this same fd.
+  fd = open("/dev/uinput", O_RDWR | O_NONBLOCK);
   if (fd < 0) {
     perror("open");
     exit(1);
@@ -37,13 +49,20 @@ Gamepad::Gamepad() {
   usetup.id.vendor = 0x045e;  // Microsoft
   usetup.id.product = 0x028e; // Xbox 360 Controller
   strncpy(usetup.name, "Gamypad", UINPUT_MAX_NAME_SIZE);
+  // Non-zero, or the kernel refuses to accept any force-feedback effects.
+  usetup.ff_effects_max = FF_EFFECTS_MAX;
 
   ioctl(fd, UI_DEV_SETUP, &usetup);
   ioctl(fd, UI_DEV_CREATE);
   sleep(1);
+
+  // After UI_DEV_CREATE a game can upload effects at any moment.
+  startRumbleThread();
 }
 
 Gamepad::~Gamepad() {
+  // Stop answering uploads before the device goes away.
+  stopRumbleThread();
   ioctl(fd, UI_DEV_DESTROY);
   close(fd);
 }
@@ -57,6 +76,10 @@ void Gamepad::enableGamepad() {
   ioctl(fd, UI_SET_EVBIT, EV_KEY);
   ioctl(fd, UI_SET_EVBIT, EV_SYN);
   ioctl(fd, UI_SET_EVBIT, EV_ABS);
+
+  // Force feedback: the pad advertises rumble only.
+  ioctl(fd, UI_SET_EVBIT, EV_FF);
+  ioctl(fd, UI_SET_FFBIT, FF_RUMBLE);
 
   ioctl(fd, UI_SET_ABSBIT, ABS_X);
   ioctl(fd, UI_SET_ABSBIT, ABS_Y);
@@ -196,4 +219,136 @@ void Gamepad::setTrigger(int type, int value) {
   int code = type == 0 ? ABS_Z : ABS_RZ;
   emit(EV_ABS, code, value);
   emit(EV_SYN, SYN_REPORT, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Force feedback (rumble)
+// ---------------------------------------------------------------------------
+
+void Gamepad::startRumbleThread() {
+  wakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (wakeFd < 0) {
+    perror("eventfd");
+    return; // input still works; rumble just stays silent
+  }
+  rumbleThread = std::thread([this] { rumbleLoop(); });
+}
+
+void Gamepad::stopRumbleThread() {
+  if (wakeFd >= 0) {
+    uint64_t one = 1;
+    ssize_t ignored = write(wakeFd, &one, sizeof(one));
+    (void)ignored;
+  }
+  if (rumbleThread.joinable()) rumbleThread.join();
+  if (wakeFd >= 0) {
+    close(wakeFd);
+    wakeFd = -1;
+  }
+}
+
+void Gamepad::rumbleLoop() {
+  struct pollfd fds[2];
+  fds[0] = {fd, POLLIN, 0};
+  fds[1] = {wakeFd, POLLIN, 0};
+
+  while (true) {
+    int ready = poll(fds, 2, -1);
+    if (ready < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (fds[1].revents & POLLIN) break; // asked to exit
+    if (fds[0].revents & POLLIN) drainRumbleEvents();
+    if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+  }
+}
+
+void Gamepad::drainRumbleEvents() {
+  struct input_event ie;
+  while (true) {
+    ssize_t n = read(fd, &ie, sizeof(ie));
+    if (n != (ssize_t)sizeof(ie)) break; // EAGAIN: drained
+
+    if (ie.type == EV_UINPUT) {
+      if (ie.code == UI_FF_UPLOAD) handleUpload(ie.value);
+      else if (ie.code == UI_FF_ERASE) handleErase(ie.value);
+    } else if (ie.type == EV_FF) {
+      handlePlayback(ie.code, ie.value);
+    }
+  }
+}
+
+// A game uploaded (or replaced) an effect. The kernel keeps the game's call
+// blocked until UI_END_FF_UPLOAD, so always finish the handshake.
+void Gamepad::handleUpload(int requestId) {
+  struct uinput_ff_upload upload;
+  memset(&upload, 0, sizeof(upload));
+  upload.request_id = requestId;
+  if (ioctl(fd, UI_BEGIN_FF_UPLOAD, &upload) < 0) return;
+
+  const int id = upload.effect.id;
+  if (upload.effect.type == FF_RUMBLE) {
+    effects[id] = upload.effect;
+    upload.retval = 0;
+    // Replacing an effect that is playing changes it in place.
+    if (playing.count(id)) pushStart(id, upload.effect);
+  } else {
+    upload.retval = -EINVAL; // only rumble is advertised
+  }
+
+  ioctl(fd, UI_END_FF_UPLOAD, &upload);
+}
+
+// A game erased an effect (or the kernel is freeing it on close).
+void Gamepad::handleErase(int requestId) {
+  struct uinput_ff_erase erase;
+  memset(&erase, 0, sizeof(erase));
+  erase.request_id = requestId;
+  if (ioctl(fd, UI_BEGIN_FF_ERASE, &erase) < 0) return;
+
+  const int id = (int)erase.effect_id;
+  effects.erase(id);
+  playing.erase(id);
+  pushRumble({RUMBLE_REMOVE, id, 0, 0, 0, 0});
+
+  erase.retval = 0;
+  ioctl(fd, UI_END_FF_ERASE, &erase);
+}
+
+// value > 0: start (the number is a repeat count, which we do not honour: one
+// play is one `durationMs`). value == 0: stop.
+void Gamepad::handlePlayback(int effectId, int value) {
+  if (value > 0) {
+    auto it = effects.find(effectId);
+    if (it == effects.end()) return; // never uploaded, nothing to play
+    playing.insert(effectId);
+    pushStart(effectId, it->second);
+  } else {
+    playing.erase(effectId);
+    pushRumble({RUMBLE_STOP, effectId, 0, 0, 0, 0});
+  }
+}
+
+void Gamepad::pushStart(int effectId, const ff_effect& effect) {
+  pushRumble({RUMBLE_START, effectId, (int32_t)effect.u.rumble.strong_magnitude,
+              (int32_t)effect.u.rumble.weak_magnitude,
+              (int32_t)effect.replay.length, (int32_t)effect.replay.delay});
+}
+
+void Gamepad::pushRumble(const RumbleEvent& event) {
+  std::lock_guard<std::mutex> lock(rumbleMutex);
+  if (rumbleQueue.size() >= RUMBLE_QUEUE_MAX) {
+    rumbleQueue.clear();
+    rumbleQueue.push_back({RUMBLE_STOP_ALL, -1, 0, 0, 0, 0});
+  }
+  rumbleQueue.push_back(event);
+}
+
+bool Gamepad::pollRumble(RumbleEvent* out) {
+  std::lock_guard<std::mutex> lock(rumbleMutex);
+  if (rumbleQueue.empty()) return false;
+  *out = rumbleQueue.front();
+  rumbleQueue.pop_front();
+  return true;
 }

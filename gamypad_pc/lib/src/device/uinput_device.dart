@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi';
 
 import 'package:ffi/ffi.dart';
@@ -5,12 +6,30 @@ import 'package:gamypad_pc/src/device/gamepad_device.dart';
 import 'package:protocol/protocol.dart';
 
 import 'gamepad_ffi.dart';
+import 'rumble_event.dart';
 
 class UinputDevice implements GamepadDevice {
-  UinputDevice() : _handle = gamepadNew();
+  UinputDevice() : _handle = gamepadNew() {
+    _rumble = StreamController<RumbleMessage>.broadcast(
+      onListen: _startRumblePolling,
+      onCancel: _stopRumblePolling,
+    );
+  }
+
+  /// How often native is asked for new force-feedback events. Native queues
+  /// and answers the kernel on its own thread, so this only bounds how late a
+  /// vibration reaches the phone.
+  static const rumblePollInterval = Duration(milliseconds: 8);
+
+  /// Events handled per tick at most, so a flood cannot starve the UI thread.
+  static const _rumbleBatch = 32;
 
   final Pointer<Void> _handle;
   bool _disposed = false;
+
+  late final StreamController<RumbleMessage> _rumble;
+  Timer? _rumblePoll;
+  Pointer<NativeRumbleEvent>? _rumbleEvent;
 
   // Created on the first motion message: most sessions never send one, and the
   // device is visible system-wide while it exists.
@@ -71,6 +90,39 @@ class UinputDevice implements GamepadDevice {
   }
 
   @override
+  Stream<RumbleMessage> get rumble => _rumble.stream;
+
+  void _startRumblePolling() {
+    if (_disposed || _rumblePoll != null) return;
+    final event = _rumbleEvent ??= calloc<NativeRumbleEvent>();
+    // Anything queued before anyone listened is stale; do not replay it.
+    while (gamepadPollRumble(_handle, event) != 0) {}
+    _rumblePoll = Timer.periodic(rumblePollInterval, (_) => _pollRumble());
+  }
+
+  void _stopRumblePolling() {
+    _rumblePoll?.cancel();
+    _rumblePoll = null;
+  }
+
+  void _pollRumble() {
+    final event = _rumbleEvent;
+    if (_disposed || event == null) return;
+    for (var i = 0; i < _rumbleBatch; i++) {
+      if (gamepadPollRumble(_handle, event) == 0) return;
+      final message = rumbleMessageFromNative(
+        type: event.ref.type,
+        effectId: event.ref.effectId,
+        strong: event.ref.strong,
+        weak: event.ref.weak,
+        durationMs: event.ref.durationMs,
+        delayMs: event.ref.delayMs,
+      );
+      if (message != null) _rumble.add(message);
+    }
+  }
+
+  @override
   void setMotion(MotionMessage m) {
     if (_motionFailed) return;
     var handle = _motion;
@@ -89,6 +141,11 @@ class UinputDevice implements GamepadDevice {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _stopRumblePolling();
+    final event = _rumbleEvent;
+    if (event != null) calloc.free(event);
+    _rumbleEvent = null;
+    unawaited(_rumble.close());
     final motion = _motion;
     if (motion != null) motionDelete(motion);
     _motion = null;

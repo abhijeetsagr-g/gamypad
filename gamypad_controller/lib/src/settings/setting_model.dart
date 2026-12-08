@@ -31,6 +31,10 @@ class SettingModel {
   /// Aim and tilt: fuse gyro and accelerometer instead of using one alone.
   final bool gyroSixAxis;
 
+  /// Experimental. Vibrate this phone when a game on the PC sends controller
+  /// rumble. Off by default; turning it off also cancels any vibration.
+  final bool realtimeRumble;
+
   const SettingModel({
     this.vibrate = false,
     this.digitalTriggers = false,
@@ -42,6 +46,7 @@ class SettingModel {
     this.gyroInvertY = false,
     this.gyroHold = false,
     this.gyroSixAxis = true,
+    this.realtimeRumble = false,
   });
 
   SettingModel copyWith({
@@ -55,6 +60,7 @@ class SettingModel {
     bool? gyroInvertY,
     bool? gyroHold,
     bool? gyroSixAxis,
+    bool? realtimeRumble,
   }) => SettingModel(
     vibrate: vibrate ?? this.vibrate,
     digitalTriggers: digitalTriggers ?? this.digitalTriggers,
@@ -66,6 +72,7 @@ class SettingModel {
     gyroInvertY: gyroInvertY ?? this.gyroInvertY,
     gyroHold: gyroHold ?? this.gyroHold,
     gyroSixAxis: gyroSixAxis ?? this.gyroSixAxis,
+    realtimeRumble: realtimeRumble ?? this.realtimeRumble,
   );
 
   String encode() => jsonEncode({
@@ -79,6 +86,7 @@ class SettingModel {
     'gyroInvertY': gyroInvertY,
     'gyroHold': gyroHold,
     'gyroSixAxis': gyroSixAxis,
+    'realtimeRumble': realtimeRumble,
   });
 
   factory SettingModel.decode(String source) {
@@ -96,6 +104,7 @@ class SettingModel {
     final gyroInvertY = json['gyroInvertY'];
     final gyroHold = json['gyroHold'];
     final gyroSixAxis = json['gyroSixAxis'];
+    final realtimeRumble = json['realtimeRumble'];
     return SettingModel(
       vibrate: vibrate is bool ? vibrate : false,
       digitalTriggers: digitalTriggers is bool ? digitalTriggers : false,
@@ -109,6 +118,7 @@ class SettingModel {
       gyroInvertY: gyroInvertY is bool ? gyroInvertY : false,
       gyroHold: gyroHold is bool ? gyroHold : false,
       gyroSixAxis: gyroSixAxis is bool ? gyroSixAxis : true,
+      realtimeRumble: realtimeRumble is bool ? realtimeRumble : false,
     );
   }
 
@@ -125,7 +135,8 @@ class SettingModel {
           other.gyroMode == gyroMode &&
           other.gyroInvertY == gyroInvertY &&
           other.gyroHold == gyroHold &&
-          other.gyroSixAxis == gyroSixAxis;
+          other.gyroSixAxis == gyroSixAxis &&
+          other.realtimeRumble == realtimeRumble;
   @override
   int get hashCode => Object.hash(
     vibrate,
@@ -138,6 +149,7 @@ class SettingModel {
     gyroInvertY,
     gyroHold,
     gyroSixAxis,
+    realtimeRumble,
   );
 
   @override
@@ -146,5 +158,6 @@ class SettingModel {
       'rememberPcAddress: $rememberPcAddress, savedPcAddress: $savedPcAddress, '
       'savedPcPort: $savedPcPort, '
       'gyroEnabled: $gyroEnabled, gyroMode: ${gyroMode.name}, '
-      'invertY: $gyroInvertY, hold: $gyroHold, sixAxis: $gyroSixAxis)';
+      'invertY: $gyroInvertY, hold: $gyroHold, sixAxis: $gyroSixAxis, '
+      'realtimeRumble: $realtimeRumble)';
 }

@@ -36,6 +36,12 @@ extern "C" {
         gp->setDpad(xValue, yValue);
     }
 
+    // Force feedback. Copies the oldest pending event into `out` and returns
+    // 1, or returns 0 when there is nothing to collect. Never blocks.
+    int Gamepad_pollRumble(Gamepad* gp, RumbleEvent* out) {
+        return gp->pollRumble(out) ? 1 : 0;
+    }
+
     // Motion sensors. Motion_new returns null when the device cannot be created.
     Motion* Motion_new() {
         Motion* m = new Motion();
