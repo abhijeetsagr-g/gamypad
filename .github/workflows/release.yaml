@@ -390,7 +390,7 @@ jobs:
               command -v bsdtar
 
               # Force Zstandard package compression.
-              printf "\nPKGEXT='\''\.pkg.tar.zst'\''\n" >> /etc/makepkg.conf
+              printf '%s\n' "PKGEXT='.pkg.tar.zst'" >> /etc/makepkg.conf
 
               grep "^PKGEXT=" /etc/makepkg.conf
 
