@@ -335,6 +335,8 @@ jobs:
       - name: Build Arch package
         shell: bash
         run: |
+          set -euo pipefail
+
           VERSION="${{ needs.prepare.outputs.version }}"
           VARIANT="${{ needs.prepare.outputs.variant }}"
           ARCH="${{ matrix.arch }}"
@@ -381,62 +383,51 @@ jobs:
             -w /build \
             menci/archlinuxarm:base-devel \
             bash -lc '
-              set -e
+              set -euo pipefail
 
               command -v makepkg
               command -v zstd
               command -v bsdtar
 
+              # Force Zstandard package compression.
+              printf "\nPKGEXT='\''\.pkg.tar.zst'\''\n" >> /etc/makepkg.conf
+
+              grep "^PKGEXT=" /etc/makepkg.conf
+
               useradd -m builder
               chown -R builder:builder /build
 
-              set +e
               su builder -c "makepkg --noconfirm --cleanbuild --nodeps"
-              BUILD_STATUS=$?
-              set -e
 
-              echo "makepkg exit status: $BUILD_STATUS"
+              echo "=== Generated packages ==="
+              find /build -maxdepth 1 -type f -name "*.pkg.tar.zst" -print
 
-              echo "=== Generated files ==="
-              find /build -maxdepth 2 -type f -printf "%p (%s bytes)\n"
-
-              PACKAGE="$(find /build -maxdepth 2 -type f -name "*.pkg.tar.zst" -print -quit)"
+              PACKAGE="$(find /build -maxdepth 1 -type f -name "*.pkg.tar.zst" -print -quit)"
 
               if [ -z "$PACKAGE" ]; then
-                echo "ERROR: No package was generated."
+                echo "ERROR: No Zstandard Arch package was generated."
                 exit 1
               fi
 
               echo "=== Validating package ==="
 
-              if ! bsdtar -tf "$PACKAGE" > /tmp/package-contents.txt; then
-                echo "ERROR: Invalid package archive."
-                exit 1
-              fi
+              bsdtar -tf "$PACKAGE" > /tmp/package-contents.txt
 
               if [ ! -s /tmp/package-contents.txt ]; then
                 echo "ERROR: Empty package archive."
                 exit 1
               fi
 
-              echo "=== Valid archive ==="
+              echo "=== Valid Zstandard package ==="
               ls -lh "$PACKAGE"
-
-              if [ "$BUILD_STATUS" -ne 0 ]; then
-                echo "::warning::makepkg returned $BUILD_STATUS, but the package is valid. Continuing."
-              fi
-
-              echo "=== Arch packaging completed ==="
             '
 
           echo "=== Checking host artifacts ==="
 
-          find arch-build -maxdepth 2 -type f -printf "%p (%s bytes)\n"
-
-          PACKAGE="$(find arch-build -maxdepth 2 -type f -name '*.pkg.tar.zst' -print -quit)"
+          PACKAGE="$(find arch-build -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -quit)"
 
           if [ -z "$PACKAGE" ]; then
-            echo "::error::No Arch package found on the host."
+            echo "::error::No Zstandard Arch package found on the host."
             exit 1
           fi
 
