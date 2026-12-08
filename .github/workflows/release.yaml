@@ -3,80 +3,105 @@ name: Gamypad CI/CD
 
 on:
   push:
-    branches:
-      - "**"
     tags:
       - "v*"
-
-  pull_request:
 
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.0 or 1.0.0)"
-        required: true
+        description: "Release version (leave empty to use pubspec.yaml)"
+        required: false
+        type: string
+
+      variant:
+        description: "Build variant"
+        required: false
+        default: "1"
+        type: string
+
+      release_notes:
+        description: "Release notes (optional)"
+        required: false
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
-concurrency:
-  group: gamypad-${{ github.ref }}
-  cancel-in-progress: true
+env:
+  FLUTTER_VERSION: "3.47.9"
+  NDK_VERSION: "28.2.13676358"
+  BUILD_NUMBER: ${{ github.run_number }}
 
 jobs:
-  # ==========================================
-  # BUILD METADATA
-  # ==========================================
-
   prepare:
-    name: Prepare Build Metadata
-    runs-on: ubuntu-22.04
+    name: Prepare release metadata
+    runs-on: ubuntu-24.04
 
     outputs:
       version: ${{ steps.meta.outputs.version }}
-      build_number: ${{ steps.meta.outputs.build_number }}
-      artifact_suffix: ${{ steps.meta.outputs.artifact_suffix }}
+      variant: ${{ steps.meta.outputs.variant }}
+      tag: ${{ steps.meta.outputs.tag }}
+      release_notes: ${{ steps.meta.outputs.release_notes }}
 
     steps:
-      - name: Prepare build metadata
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare metadata
         id: meta
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_VARIANT: ${{ inputs.variant }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="$INPUT_VERSION"
 
-          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            VERSION="$INPUT_VERSION"
-
-            if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}(-[0-9A-Za-z.-]+)?$ ]]; then
-              echo "Invalid version: $VERSION"
-              exit 1
-            fi
-
-          else
-            VERSION="0.0.0"
+          if [ -z "$VERSION" ] && [ "$REF_TYPE" = "tag" ]; then
+            VERSION="${REF_NAME#v}"
           fi
 
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" || "$GITHUB_REF" == refs/tags/v* ]]; then
-            ARTIFACT_SUFFIX="$VERSION"
+          if [ -z "$VERSION" ]; then
+            VERSION="$(sed -n 's/^version: *//p' gamypad_pc/pubspec.yaml | head -n1)"
+          fi
+
+          VERSION="${VERSION%%+*}"
+          VERSION="${VERSION#v}"
+
+          VARIANT="${INPUT_VARIANT:-1}"
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
           else
-            ARTIFACT_SUFFIX="ci-${GITHUB_SHA::7}"
+            TAG="v$VERSION"
+          fi
+
+          if [ -n "$INPUT_NOTES" ]; then
+            NOTES="$INPUT_NOTES"
+          elif [ -f CHANGELOG.md ]; then
+            NOTES="$(cat CHANGELOG.md)"
+          else
+            NOTES="$(git log -1 --pretty=%B)"
           fi
 
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "build_number=$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
-          echo "artifact_suffix=$ARTIFACT_SUFFIX" >> "$GITHUB_OUTPUT"
+          echo "variant=$VARIANT" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-  # ==========================================
-  # LINUX BUILDS
-  # x86_64 + ARM64
-  # ==========================================
+          {
+            echo "release_notes<<RELEASE_NOTES_EOF"
+            printf '%s\n' "$NOTES"
+            echo "RELEASE_NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Version: $VERSION"
+          echo "Variant: $VARIANT"
+          echo "Release tag: $TAG"
 
   build-linux:
-    name: Linux (${{ matrix.arch }})
+    name: Build Linux (${{ matrix.arch }})
     needs: prepare
 
     strategy:
@@ -85,327 +110,276 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-24.04
+            flutter_mode: action
             flutter_arch: x64
             deb_arch: amd64
 
-          - arch: aarch64
+          - arch: arm64
             runner: ubuntu-24.04-arm
+            flutter_mode: source
             flutter_arch: arm64
             deb_arch: arm64
 
     runs-on: ${{ matrix.runner }}
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: "3.47.9"
-          channel: stable
-          cache: true
-
-      # ------------------------------------------
-      # Dependencies
-      # ------------------------------------------
-
-      - name: Install Linux build dependencies
+      - name: Install Linux dependencies
         run: |
           sudo apt-get update
-
           sudo apt-get install -y \
-            build-essential \
+            clang \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libgtk-3-dev \
+            liblzma-dev \
+            dpkg-dev \
             curl \
             file \
-            patchelf \
-            desktop-file-utils \
-            pkg-config \
             imagemagick \
-            libgtk-3-dev \
-            libglib2.0-dev \
-            libgirepository1.0-dev \
-            gobject-introspection \
-            librsvg2-dev \
-            libfuse2 \
-            fuse \
-            libblkid-dev \
-            liblzma-dev \
-            libgcrypt20-dev \
-            zstd \
-            dpkg-dev \
-            docker.io
+            zstd
 
-      - name: Get Linux dependencies
-        working-directory: gamypad_pc
-        run: flutter pub get
+      - name: Set up Flutter (x64)
+        if: matrix.flutter_mode == 'action'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
 
-      # ------------------------------------------
-      # Flutter Linux build
-      # ------------------------------------------
+      - name: Set up Flutter (ARM64)
+        if: matrix.flutter_mode == 'source'
+        shell: bash
+        run: |
+          test "$(uname -m)" = "aarch64"
+
+          git clone \
+            --depth 1 \
+            --branch "$FLUTTER_VERSION" \
+            https://github.com/flutter/flutter.git \
+            "$RUNNER_TEMP/flutter"
+
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Bootstrap Flutter
+        run: |
+          flutter --version
+          flutter config --enable-linux-desktop
+          flutter precache --linux
+          flutter doctor -v
 
       - name: Build Linux application
         working-directory: gamypad_pc
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
         run: |
+          flutter pub get
+
           flutter build linux \
             --release \
-            --build-name="$VERSION" \
+            --build-name="${{ needs.prepare.outputs.version }}" \
             --build-number="$BUILD_NUMBER"
 
-      - name: Prepare release assets
-        run: mkdir -p release-assets
+          BUNDLE_DIR="build/linux/${{ matrix.flutter_arch }}/release/bundle"
 
-      # ------------------------------------------
-      # Shared application bundle
-      # ------------------------------------------
+          test -x "$BUNDLE_DIR/gamypad_pc"
 
-      - name: Prepare Linux application bundle
-        working-directory: gamypad_pc
+          mkdir -p "$GITHUB_WORKSPACE/linux-output/bundle"
+          cp -a "$BUNDLE_DIR/." "$GITHUB_WORKSPACE/linux-output/bundle/"
+
+      - name: Prepare desktop assets
         run: |
-          mkdir -p package-root/opt/gamypad
-          mkdir -p package-root/usr/share/applications
-          mkdir -p package-root/usr/share/icons/hicolor/512x512/apps
+          mkdir -p linux-output/assets
 
-          cp -a build/linux/${{ matrix.flutter_arch }}/release/bundle/. \
-            package-root/opt/gamypad/
+          convert gamypad_pc/assets/icon.png \
+            -resize 512x512 \
+            linux-output/assets/gamypad.png
 
-          convert assets/icon.png -resize 512x512 gamypad.png
-
-          cp gamypad.png \
-            package-root/usr/share/icons/hicolor/512x512/apps/gamypad.png
-
-          cat > package-root/usr/share/applications/gamypad.desktop <<'EOF'
+          cat > linux-output/assets/gamypad.desktop <<'EOF'
           [Desktop Entry]
           Name=Gamypad
-          Comment=Android gamepad over UDP
-          Exec=/opt/gamypad/gamypad_pc
+          Comment=Gamypad Controller
+          Exec=gamypad
           Icon=gamypad
           Terminal=false
           Type=Application
-          Categories=Game;Utility;
+          Categories=Game;
           EOF
 
-      # ==========================================
-      # DEBIAN PACKAGE
-      # ==========================================
+          printf '#!/bin/sh\nexec /opt/gamypad/gamypad_pc "$@"\n' \
+            > linux-output/assets/gamypad-launcher
 
-      - name: Build Debian package
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.artifact_suffix }}
-          DEB_ARCH: ${{ matrix.deb_arch }}
+          chmod +x linux-output/assets/gamypad-launcher
+
+      - name: Build AppImage
+        if: matrix.arch == 'x86_64'
+        working-directory: linux-output
         run: |
-          DEB_ROOT="deb-package"
+          mkdir -p AppDir/usr/bin
+          mkdir -p AppDir/usr/share/applications
+          mkdir -p AppDir/usr/share/icons/hicolor/512x512/apps
 
-          mkdir -p "$DEB_ROOT/DEBIAN"
-          mkdir -p "$DEB_ROOT/opt/gamypad"
-          mkdir -p "$DEB_ROOT/usr/share/applications"
-          mkdir -p "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps"
+          cp -a bundle/. AppDir/usr/bin/
+          cp assets/gamypad.desktop AppDir/usr/share/applications/
+          cp assets/gamypad.png AppDir/usr/share/icons/hicolor/512x512/apps/
 
-          cp -a gamypad_pc/package-root/opt/gamypad/. \
-            "$DEB_ROOT/opt/gamypad/"
+          curl -fL \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage \
+            -o linuxdeploy
 
-          cp gamypad_pc/package-root/usr/share/applications/gamypad.desktop \
-            "$DEB_ROOT/usr/share/applications/"
+          curl -fL \
+            https://github.com/linuxdeploy/linuxdeploy-plugin-gtk/releases/download/continuous/linuxdeploy-plugin-gtk.sh \
+            -o linuxdeploy-plugin-gtk
 
-          cp gamypad_pc/gamypad.png \
-            "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/gamypad.png"
+          chmod +x linuxdeploy linuxdeploy-plugin-gtk
 
-          DEB_VERSION="${VERSION//-/~}"
+          export PATH="$PWD:$PATH"
 
-          cat > "$DEB_ROOT/DEBIAN/control" <<EOF
+          ./linuxdeploy \
+            --appimage-extract-and-run \
+            --appdir AppDir \
+            --executable AppDir/usr/bin/gamypad_pc \
+            --desktop-file AppDir/usr/share/applications/gamypad.desktop \
+            --icon-file AppDir/usr/share/icons/hicolor/512x512/apps/gamypad.png \
+            --plugin gtk \
+            --output appimage
+
+          mkdir -p ../release-assets
+
+          APPIMAGE="$(find . -maxdepth 1 -name '*.AppImage' -print -quit)"
+          test -n "$APPIMAGE"
+
+          cp "$APPIMAGE" \
+            "../release-assets/Gamypad-${{ needs.prepare.outputs.version }}-variant${{ needs.prepare.outputs.variant }}-x86_64.AppImage"
+
+      - name: Build DEB package
+        run: |
+          VERSION="${{ needs.prepare.outputs.version }}"
+          VARIANT="${{ needs.prepare.outputs.variant }}"
+          DEB_ARCH="${{ matrix.deb_arch }}"
+
+          ROOT="linux-output/deb-root"
+
+          mkdir -p "$ROOT/opt/gamypad"
+          mkdir -p "$ROOT/usr/bin"
+          mkdir -p "$ROOT/usr/share/applications"
+          mkdir -p "$ROOT/usr/share/pixmaps"
+          mkdir -p "$ROOT/DEBIAN"
+
+          cp -a linux-output/bundle/. "$ROOT/opt/gamypad/"
+
+          install -Dm755 \
+            linux-output/assets/gamypad-launcher \
+            "$ROOT/usr/bin/gamypad"
+
+          install -Dm644 \
+            linux-output/assets/gamypad.desktop \
+            "$ROOT/usr/share/applications/gamypad.desktop"
+
+          install -Dm644 \
+            linux-output/assets/gamypad.png \
+            "$ROOT/usr/share/pixmaps/gamypad.png"
+
+          cat > "$ROOT/DEBIAN/control" <<EOF
           Package: gamypad
-          Version: ${DEB_VERSION}
+          Version: $VERSION
           Section: games
           Priority: optional
-          Architecture: ${DEB_ARCH}
-          Depends: libc6, libgtk-3-0 | libgtk-3-0t64, libglib2.0-0 | libglib2.0-0t64, libstdc++6, libgcc-s1, libgcrypt20, liblzma5, libblkid1
+          Architecture: $DEB_ARCH
           Maintainer: Gamypad
-          Description: Android gamepad over UDP
-           Desktop gamepad controller for Android devices.
+          Description: Gamypad Controller
+          Depends: libgtk-3-0 | libgtk-3-0t64, libglib2.0-0, libgl1, libstdc++6
           EOF
 
-          dpkg-deb --root-owner-group --build "$DEB_ROOT" \
-            "release-assets/Gamypad-${ARTIFACT_SUFFIX}-linux-${DEB_ARCH}.deb"
+          mkdir -p release-assets
 
-      # ==========================================
-      # ARCH LINUX PACKAGE
-      # ==========================================
+          dpkg-deb --build --root-owner-group \
+            "$ROOT" \
+            "release-assets/Gamypad-${VERSION}-variant${VARIANT}-linux-${DEB_ARCH}.deb"
 
-      - name: Build Arch Linux package
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.artifact_suffix }}
+      - name: Build Arch package
         run: |
-          mkdir -p arch-package
-          cd arch-package
+          VERSION="${{ needs.prepare.outputs.version }}"
+          VARIANT="${{ needs.prepare.outputs.variant }}"
+          ARCH="${{ matrix.arch }}"
 
-          tar -czf bundle.tar.gz \
-            -C ../gamypad_pc/package-root/opt gamypad
+          mkdir -p arch-build release-assets
 
-          cp ../gamypad_pc/gamypad.png .
-          cp ../gamypad_pc/package-root/usr/share/applications/gamypad.desktop .
+          cp -a linux-output/bundle arch-build/
+          cp linux-output/assets/gamypad.desktop arch-build/
+          cp linux-output/assets/gamypad.png arch-build/
+          cp linux-output/assets/gamypad-launcher arch-build/
 
-          PKGVER="${VERSION//-/_}"
+          tar -czf arch-build/bundle.tar.gz -C arch-build bundle
 
-          cat > PKGBUILD <<'EOF'
+          cat > arch-build/PKGBUILD <<'EOF'
           pkgname=gamypad
-          pkgver=@PKGVER@
+          pkgver=${{ needs.prepare.outputs.version }}
           pkgrel=1
-          pkgdesc="Android gamepad over UDP"
+          pkgdesc="Gamypad Controller"
           arch=('x86_64' 'aarch64')
-          url="https://github.com/anime-kun32/gamypad"
-          depends=('glibc' 'gcc-libs' 'gtk3' 'glib2' 'libgcrypt' 'xz' 'util-linux-libs')
-          source=('bundle.tar.gz' 'gamypad.desktop' 'gamypad.png')
-          sha256sums=('SKIP' 'SKIP' 'SKIP')
+          depends=('gtk3' 'glib2' 'gcc-libs' 'libglvnd')
+          source=('bundle.tar.gz' 'gamypad.desktop' 'gamypad.png' 'gamypad-launcher')
+          sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
 
           package() {
-            install -d "$pkgdir/opt/gamypad"
-            install -d "$pkgdir/usr/share/applications"
-            install -d "$pkgdir/usr/share/icons/hicolor/512x512/apps"
+            install -dm755 "$pkgdir/opt/gamypad"
+            cp -a "$srcdir/bundle/." "$pkgdir/opt/gamypad/"
 
-            tar -xzf "$srcdir/bundle.tar.gz" -C "$pkgdir/opt"
+            install -Dm755 "$srcdir/gamypad-launcher" \
+              "$pkgdir/usr/bin/gamypad"
 
             install -Dm644 "$srcdir/gamypad.desktop" \
               "$pkgdir/usr/share/applications/gamypad.desktop"
 
             install -Dm644 "$srcdir/gamypad.png" \
-              "$pkgdir/usr/share/icons/hicolor/512x512/apps/gamypad.png"
+              "$pkgdir/usr/share/pixmaps/gamypad.png"
           }
           EOF
 
-          sed -i "s/@PKGVER@/$PKGVER/" PKGBUILD
+          docker --version
 
           docker run --rm \
-            -v "$PWD:/work" \
-            -w /work \
+            -v "$PWD/arch-build:/build" \
+            -w /build \
             archlinux:base-devel \
             bash -lc '
+              pacman -Syu --noconfirm zstd
               useradd -m builder
-              chown -R builder:builder /work
-
-              runuser -u builder -- \
-                makepkg --nodeps --noconfirm --cleanbuild
+              chown -R builder:builder /build
+              su builder -c "makepkg --noconfirm --cleanbuild --nodeps"
             '
 
-          cp ./*.pkg.tar.zst \
-            "../release-assets/gamypad-${ARTIFACT_SUFFIX}-1-${{ matrix.arch }}.pkg.tar.zst"
+          PACKAGE="$(find arch-build -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
+          test -n "$PACKAGE"
 
-      # ==========================================
-      # APPIMAGE (x86_64 ONLY)
-      # ==========================================
+          cp "$PACKAGE" \
+            "release-assets/Gamypad-${VERSION}-variant${VARIANT}-linux-${ARCH}.pkg.tar.zst"
 
-      - name: Download AppImage tools
-        if: matrix.arch == 'x86_64'
+      - name: Generate individual SHA256 files
         run: |
-          mkdir -p tools
+          mkdir -p release-assets
 
-          curl -fL \
-            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage \
-            -o tools/linuxdeploy
-
-          curl -fL \
-            https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh \
-            -o tools/linuxdeploy-plugin-gtk.sh
-
-          curl -fL \
-            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
-            -o tools/appimagetool
-
-          chmod +x tools/linuxdeploy
-          chmod +x tools/linuxdeploy-plugin-gtk.sh
-          chmod +x tools/appimagetool
-
-          echo "$GITHUB_WORKSPACE/tools" >> "$GITHUB_PATH"
-
-      - name: Prepare AppDir
-        if: matrix.arch == 'x86_64'
-        working-directory: gamypad_pc
-        run: |
-          rm -rf AppDir
-
-          mkdir -p AppDir/usr/bin
-
-          cp -a build/linux/x64/release/bundle/. \
-            AppDir/usr/bin/
-
-          convert assets/icon.png -resize 512x512 AppDir/gamypad.png
-
-          cat > AppDir/gamypad.desktop <<'EOF'
-          [Desktop Entry]
-          Name=Gamypad
-          Comment=Android gamepad over UDP
-          Exec=gamypad_pc
-          Icon=gamypad
-          Terminal=false
-          Type=Application
-          Categories=Game;Utility;
-          EOF
-
-          desktop-file-validate AppDir/gamypad.desktop
-
-      - name: Bundle AppImage dependencies
-        if: matrix.arch == 'x86_64'
-        working-directory: gamypad_pc
-        env:
-          APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: |
-          linuxdeploy \
-            --appdir AppDir \
-            --executable AppDir/usr/bin/gamypad_pc \
-            --desktop-file AppDir/gamypad.desktop \
-            --icon-file AppDir/gamypad.png \
-            --plugin gtk
-
-          test -e AppDir/AppRun
-          test -f AppDir/usr/bin/gamypad_pc
-
-      - name: Package AppImage
-        if: matrix.arch == 'x86_64'
-        env:
-          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.artifact_suffix }}
-          APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: |
-          ARCH=x86_64 tools/appimagetool \
-            gamypad_pc/AppDir \
-            "release-assets/Gamypad-${ARTIFACT_SUFFIX}-linux-x86_64.AppImage"
-
-          chmod +x release-assets/*.AppImage
-
-      # ==========================================
-      # INDIVIDUAL LINUX CHECKSUMS
-      # ==========================================
-
-      - name: Generate individual SHA-256 checksums
-        working-directory: release-assets
-        run: |
-          for file in *; do
-            [ -f "$file" ] || continue
+          find release-assets -maxdepth 1 -type f ! -name '*.sha256' -print0 |
+          while IFS= read -r -d '' file; do
             sha256sum "$file" > "$file.sha256"
           done
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: gamypad-linux-${{ matrix.arch }}
+          name: release-linux-${{ matrix.arch }}
           path: release-assets/*
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
-  # ==========================================
-  # ANDROID BUILD
-  # ==========================================
-
-  build-android:
-    name: Android (APK + AAB)
+  build-android-apk:
+    name: Build Android APK
     needs: prepare
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Set up Java
@@ -414,141 +388,147 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK
+        run: |
+          sdkmanager --install "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.47.9"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
-          cache: true
 
-      - name: Install Android NDK
-        shell: bash
-        run: |
-          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
-          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
-          NDK_VERSION="28.2.13676358"
-
-          echo "Android SDK: $SDK"
-
-          rm -rf "$SDK/ndk/$NDK_VERSION"
-
-          for attempt in 1 2 3; do
-            echo "Installing NDK (attempt $attempt/3)..."
-
-            if "$SDKMANAGER" --install "ndk;$NDK_VERSION"; then
-              break
-            fi
-
-            rm -rf "$SDK/ndk/$NDK_VERSION"
-
-            if [ "$attempt" -eq 3 ]; then
-              echo "NDK installation failed."
-              exit 1
-            fi
-
-            sleep 10
-          done
-
-          test -f "$SDK/ndk/$NDK_VERSION/source.properties"
-
-      - name: Get Android dependencies
+      - name: Build APK
         working-directory: gamypad_controller
-        run: flutter pub get
-
-      # ------------------------------------------
-      # Android APK + AAB
-      # ------------------------------------------
-
-      - name: Build Android APK and AAB
-        working-directory: gamypad_controller
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
-          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.artifact_suffix }}
         run: |
+          flutter pub get
+
           flutter build apk \
             --release \
-            --build-name="$VERSION" \
+            --build-name="${{ needs.prepare.outputs.version }}" \
             --build-number="$BUILD_NUMBER"
+
+          mkdir -p "$GITHUB_WORKSPACE/release-assets"
+
+          cp build/app/outputs/flutter-apk/app-release.apk \
+            "$GITHUB_WORKSPACE/release-assets/Gamypad-Android-${{ needs.prepare.outputs.version }}-variant${{ needs.prepare.outputs.variant }}.apk"
+
+      - name: Generate SHA256
+        working-directory: release-assets
+        run: |
+          sha256sum *.apk > apk.sha256
+          mv apk.sha256 "Gamypad-Android-${{ needs.prepare.outputs.version }}-variant${{ needs.prepare.outputs.variant }}.apk.sha256"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-apk
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-android-aab:
+    name: Build Android AAB
+    needs: prepare
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK
+        run: |
+          sdkmanager --install "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+
+      - name: Build AAB
+        working-directory: gamypad_controller
+        run: |
+          flutter pub get
 
           flutter build appbundle \
             --release \
-            --build-name="$VERSION" \
+            --build-name="${{ needs.prepare.outputs.version }}" \
             --build-number="$BUILD_NUMBER"
 
-          mkdir -p ../release-assets
-
-          cp build/app/outputs/flutter-apk/app-release.apk \
-            "../release-assets/Gamypad-${ARTIFACT_SUFFIX}-android.apk"
+          mkdir -p "$GITHUB_WORKSPACE/release-assets"
 
           cp build/app/outputs/bundle/release/app-release.aab \
-            "../release-assets/Gamypad-${ARTIFACT_SUFFIX}-android.aab"
+            "$GITHUB_WORKSPACE/release-assets/Gamypad-Android-${{ needs.prepare.outputs.version }}-variant${{ needs.prepare.outputs.variant }}.aab"
 
-      # ------------------------------------------
-      # Individual Android checksums
-      # ------------------------------------------
-
-      - name: Generate individual SHA-256 checksums
+      - name: Generate SHA256
         working-directory: release-assets
         run: |
-          for file in *; do
-            [ -f "$file" ] || continue
-            sha256sum "$file" > "$file.sha256"
-          done
+          sha256sum *.aab > aab.sha256
+          mv aab.sha256 "Gamypad-Android-${{ needs.prepare.outputs.version }}-variant${{ needs.prepare.outputs.variant }}.aab.sha256"
 
-      - name: Upload Android artifacts
+      - name: Upload AAB
         uses: actions/upload-artifact@v4
         with:
-          name: gamypad-android
+          name: release-android-aab
           path: release-assets/*
           if-no-files-found: error
-          retention-days: 14
-
-  # ==========================================
-  # GITHUB RELEASE
-  # ==========================================
+          retention-days: 7
 
   release:
     name: Publish GitHub Release
-
     needs:
       - prepare
       - build-linux
-      - build-android
+      - build-android-apk
+      - build-android-aab
 
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
 
-    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
 
     steps:
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: gamypad-*
+          pattern: release-*
           path: release-assets
           merge-multiple: true
 
-      - name: Verify release assets
-        working-directory: release-assets
+      - name: Verify release files
         run: |
           echo "Release assets:"
+          find release-assets -maxdepth 1 -type f -printf '%f\n' | sort
 
-          find . -maxdepth 1 -type f -print | sort
+          test -n "$(find release-assets -maxdepth 1 -type f ! -name '*.sha256' -print -quit)"
 
-          echo "Checking individual checksums..."
-
-          for checksum in *.sha256; do
-            [ -f "$checksum" ] || continue
+          for checksum in release-assets/*.sha256; do
+            test -f "$checksum"
             sha256sum --check "$checksum"
           done
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ needs.prepare.outputs.version }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: Gamypad ${{ needs.prepare.outputs.version }}
+          name: Gamypad ${{ needs.prepare.outputs.version }} (variant ${{ needs.prepare.outputs.variant }})
+          body: ${{ needs.prepare.outputs.release_notes }}
           files: release-assets/*
-          generate_release_notes: true
-          prerelease: ${{ contains(needs.prepare.outputs.version, '-') }}
           fail_on_unmatched_files: true
+          make_latest: true
